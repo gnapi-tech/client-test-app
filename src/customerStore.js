@@ -3,7 +3,6 @@
 function createCustomerStore() {
 	const customers = new Map(); // id -> customer
 	let nextId = 1;
-
 	function createCustomer({ name, email }) {
 		if (!name) throw new Error("name is required");
 		if (!email) throw new Error("email is required");
