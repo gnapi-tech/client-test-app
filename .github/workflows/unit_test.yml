@@ -1,0 +1,118 @@
+name: Unit Tests + Push to Onion
+
+on:
+    push:
+        branches: ['main']
+    pull_request:
+
+jobs:
+    test-and-push:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 20
+                  cache: npm
+
+            - name: Install
+              run: npm ci
+
+            # Runs tests + generates coverage.
+            # Your jest config already writes junit.xml + coverage/lcov.info
+            - name: Run tests + coverage (generate junit + lcov)
+              run: npm run test:coverage
+
+            # ---- DEBUG START ----
+            - name: Debug - show workspace + report files
+              run: |
+                  echo "Branch: $GIT_BRANCH"
+                  echo "SHA: $GIT_SHA"
+                  echo "Repo: $GITHUB_REPOSITORY"
+                  echo "Runner pwd:"
+                  pwd
+
+                  echo "List root files:"
+                  ls -la
+
+                  echo "List coverage folder:"
+                  ls -la coverage || true
+
+                  echo "Check junit.xml exists:"
+                  test -f junit.xml && echo " junit.xml found" || (echo "❌ junit.xml NOT found" && exit 1)
+
+                  echo "Check coverage/lcov.info exists:"
+                  test -f coverage/lcov.info && echo " coverage/lcov.info found" || (echo "❌ coverage/lcov.info NOT found" && exit 1)
+
+                  echo "Preview junit.xml (first 20 lines):"
+                  head -n 20 junit.xml || true
+
+                  echo "Preview lcov.info (first 20 lines):"
+                  head -n 20 coverage/lcov.info || true
+              env:
+                  GIT_BRANCH: ${{ github.ref_name }}
+                  GIT_SHA: ${{ github.sha }}
+            # ---- DEBUG END ----
+
+            # Only push to Onion on main branch pushes (not PRs), to avoid double-ingesting
+            - name: Push reports to Onion (fail if upload fails)
+              if: github.event_name == 'push' && github.ref_name == 'main'
+              env:
+                  ONION_BASE_URL: ${{ secrets.ONION_BASE_URL }}
+                  ONION_INGEST_TOKEN: ${{ secrets.ONION_INGEST_TOKEN }}
+                  ONION_PROJECT_ID: ${{ secrets.ONION_PROJECT_ID }}
+                  GIT_BRANCH: ${{ github.ref_name }}
+                  GIT_SHA: ${{ github.sha }}
+              run: |
+                  set -euo pipefail
+
+                  if [ -z "${ONION_BASE_URL:-}" ]; then
+                    echo " Missing secret: ONION_BASE_URL"
+                    exit 1
+                  fi
+
+                  if [ -z "${ONION_INGEST_TOKEN:-}" ]; then
+                    echo " Missing secret: ONION_INGEST_TOKEN"
+                    exit 1
+                  fi
+
+                  if [ -z "${ONION_PROJECT_ID:-}" ]; then
+                    echo " Missing secret: ONION_PROJECT_ID"
+                    exit 1
+                  fi
+
+                  # Remove trailing slash if stored in secret
+                  BASE="${ONION_BASE_URL%/}"
+
+                  echo "ONION_BASE_URL (masked): ${BASE:0:25}... (len=${#BASE})"
+                  echo "ONION_PROJECT_ID: $ONION_PROJECT_ID"
+                  echo "GIT_BRANCH: $GIT_BRANCH"
+                  echo "GIT_SHA: $GIT_SHA"
+
+                  echo "Calling Onion ingest endpoint: $BASE/ingest/runs"
+
+                  curl -sS --fail-with-body --retry 3 --retry-delay 2 \
+                    -X POST "$BASE/ingest/runs" \
+                    -H "Authorization: Bearer $ONION_INGEST_TOKEN" \
+                    -F "projectId=$ONION_PROJECT_ID" \
+                    -F "branch=$GIT_BRANCH" \
+                    -F "commit=$GIT_SHA" \
+                    -F "junit=@junit.xml" \
+                    -F "lcov=@coverage/lcov.info" \
+                    | tee onion_response.json
+
+            # Upload response + reports as artifacts so you can inspect what got sent
+            - name: Upload debug artifacts
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: onion-debug
+                  path: |
+                      onion_response.json
+                      junit.xml
+                      coverage/lcov.info
+                      coverage/lcov-report
